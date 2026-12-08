@@ -32,6 +32,24 @@ Check(config.MaxCurrentAmps == 25 && config.MaxBatteryVolts == 58 && config.LowC
     config.WheelSizeInch == 27.5f && config.PasStopDelayMilliseconds == 250 &&
     config.StandardAssistLevels[9].Type == (Configuration.AssistFlagsType)3, "wire fixture decodes physical units and assist flags");
 Check(config.WriteToBuffer().SequenceEqual(payload), "shared Windows codec round-trips firmware wire bytes");
+// Exercise every stored centivolt in the supported 1–100 V range. Encoding an
+// unchanged decoded value must preserve the stored integer, including 32.10 V.
+var precision = new Configuration();
+bool voltageExact = true, wheelExact = true;
+for (int value = 100; value <= 10000; value++)
+{
+    precision.MaxBatteryVolts = value / 100f;
+    byte[] encoded = precision.WriteToBuffer();
+    voltageExact &= (encoded[3] | encoded[4] << 8) == value;
+}
+for (int value = 100; value <= 400; value++)
+{
+    precision.WheelSizeInch = value / 10f;
+    byte[] encoded = precision.WriteToBuffer();
+    wheelExact &= (encoded[14] | encoded[15] << 8) == value;
+}
+Check(voltageExact, "all 9901 centivolt values encode without truncation");
+Check(wheelExact, "all 301 wheel-size values encode without truncation");
 ConfigurationRules.Validate(config, BbsfwConnection.Controller.BBS02);
 string xml = Path.Combine(Path.GetTempPath(), $"bbs-fw-check-{Guid.NewGuid()}.xml");
 try
