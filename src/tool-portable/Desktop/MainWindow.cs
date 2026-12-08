@@ -38,11 +38,14 @@ public sealed class MainWindow : Window
     private Configuration config = new(BbsfwConnection.Controller.BBS02);
     private BbsfwConnection connection;
     private bool busy, hasRead, logging;
+    private Func<bool> readDisplayUnits = () => false;
+    private readonly Func<string, BbsfwConnection> createConnection;
     private static readonly FilePickerFileType XmlType = new("BBS-FW configuration") { Patterns = ["*.xml"] };
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
 
-    public MainWindow()
+    public MainWindow(Func<string, BbsfwConnection> createConnection = null)
     {
+        this.createConnection = createConnection ?? (port => new BbsfwConnection(port));
         Title = "BBS-FW Configuration · macOS / Windows / Linux";
         Width = 1040;
         Height = 800;
@@ -128,10 +131,10 @@ public sealed class MainWindow : Window
             {
                 await connection.DisposeAsync();
                 connection = null;
-                hasRead = logging = false;
+                hasRead = false;
+                SetLoggingState(false);
                 connectionStatus.Text = "Disconnected · BBS-FW required";
                 connectButton.Content = "Connect";
-                loggingButton.Content = "Start logging";
             }
             busy = false;
             UpdateActions();
@@ -170,16 +173,17 @@ public sealed class MainWindow : Window
         {
             await connection.DisposeAsync();
             connection = null;
-            hasRead = logging = false;
+            hasRead = false;
+            SetLoggingState(false);
             connectionStatus.Text = "Disconnected · BBS-FW required";
             connectButton.Content = "Connect";
-            loggingButton.Content = "Start logging";
             return;
         }
         if (ports.SelectedItem is not string port) throw new InvalidOperationException("Select a serial port.");
         if (connection != null) await connection.DisposeAsync();
         hasRead = false;
-        connection = new BbsfwConnection(port);
+        connection = createConnection(port);
+        var activeConnection = connection;
         connection.EventLog += entry => Dispatcher.UIThread.Post(() =>
         {
             logText.AppendLine($"{entry.Timestamp:HH:mm:ss.fff} [{entry.Level}] {entry.Message}");
@@ -189,13 +193,16 @@ public sealed class MainWindow : Window
         });
         connection.Disconnected += reason => Dispatcher.UIThread.Post(() =>
         {
-            hasRead = logging = false;
+            if (connection != activeConnection) return;
+            hasRead = false;
+            SetLoggingState(false);
             connectionStatus.Text = "Disconnected";
             status.Text = reason;
             UpdateActions();
         });
         status.Text = "Connecting to BBS-FW… Switch battery power on if it is off. Factory firmware cannot connect here.";
         await connection.ConnectAsync(ConnectTimeout);
+        SetLoggingState(connection.LoggingEnabled);
         controller.SelectedItem = connection.ControllerType;
         connectButton.Content = "Disconnect";
         connectionStatus.Text = $"{connection.ControllerType} · firmware {connection.FirmwareVersion} · config v{connection.ConfigVersion}";
@@ -213,7 +220,7 @@ public sealed class MainWindow : Window
     private Configuration Collect()
     {
         foreach (Action apply in commit) apply();
-        ConfigurationRules.Validate(config, (BbsfwConnection.Controller)controller.SelectedItem);
+        ConfigurationRules.ValidateStructure(config);
         return config;
     }
 
@@ -221,6 +228,7 @@ public sealed class MainWindow : Window
     {
         if (!hasRead) throw new InvalidOperationException("Read the controller before writing.");
         Configuration candidate = Collect();
+        ConfigurationRules.Validate(candidate, connection.ControllerType);
         if (!await ConfirmAsync("Write configuration", $"Write these settings to {connection.ControllerType}?\n\nMaximum current: {candidate.MaxCurrentAmps} A\nBattery maximum: {candidate.MaxBatteryVolts} V\nLow voltage cutoff: {candidate.LowCutoffVolts} V\n\nThis changes controller settings. It does not flash firmware.")) return;
         try { await connection.WriteConfigurationAsync(candidate); }
         catch { hasRead = false; throw; }
@@ -240,9 +248,9 @@ public sealed class MainWindow : Window
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Open BBS-FW configuration", FileTypeFilter = [XmlType] });
         if (files.Count == 0) return;
         string path = files[0].TryGetLocalPath() ?? throw new IOException("Select a local XML file.");
-        var loaded = new Configuration((BbsfwConnection.Controller)controller.SelectedItem);
-        loaded.ReadFromFile(path);
-        ConfigurationRules.Validate(loaded, (BbsfwConnection.Controller)controller.SelectedItem);
+        // Preserve the current units selection when opening an old Windows XML
+        // file that does not contain that field, including unsaved UI edits.
+        var loaded = ConfigurationFile.Load(path, readDisplayUnits());
         config = loaded;
         RebuildEditor();
         status.Text = "XML loaded into the editor. Controller settings have not changed.";
@@ -256,16 +264,21 @@ public sealed class MainWindow : Window
             Title = "Save BBS-FW configuration", SuggestedFileName = "bbsfw.xml", DefaultExtension = "xml", FileTypeChoices = [XmlType]
         });
         if (file == null) return;
-        candidate.WriteToFile(file.TryGetLocalPath() ?? throw new IOException("Select a local file."));
+        ConfigurationFile.Save(file.TryGetLocalPath() ?? throw new IOException("Select a local file."), candidate);
         status.Text = "XML configuration saved.";
     }
 
     private async Task ToggleLoggingAsync()
     {
         await connection.SetLoggingAsync(!logging);
-        logging = !logging;
-        loggingButton.Content = logging ? "Stop logging" : "Start logging";
+        SetLoggingState(connection.LoggingEnabled);
         status.Text = logging ? "Event logging enabled." : "Event logging disabled.";
+    }
+
+    private void SetLoggingState(bool enabled)
+    {
+        logging = enabled;
+        loggingButton.Content = enabled ? "Stop logging" : "Start logging";
     }
 
     private async Task CalibrateAsync(bool reset)
@@ -381,6 +394,8 @@ public sealed class MainWindow : Window
         if (field.FieldType == typeof(bool))
         {
             var check = new CheckBox { IsChecked = (bool)value };
+            if (name == nameof(Configuration.UseFreedomUnits))
+                readDisplayUnits = () => check.IsChecked == true;
             commit.Add(() => field.SetValue(target, check.IsChecked == true));
             editor = check;
         }
@@ -403,12 +418,17 @@ public sealed class MainWindow : Window
                 checks.Add((flag, check));
                 flags.Children.Add(check);
             }
-            commit.Add(() => field.SetValue(target, checks.Aggregate(Configuration.AssistFlagsType.None, (result, item) => item.Check.IsChecked == true ? result | item.Flag : result)));
+            // Retain unknown bits when archiving a controller read; strict
+            // write validation still rejects them.
+            var unknown = (Configuration.AssistFlagsType)((byte)(Configuration.AssistFlagsType)value & 0x80);
+            commit.Add(() => field.SetValue(target, checks.Aggregate(unknown, (result, item) => item.Check.IsChecked == true ? result | item.Flag : result)));
             editor = flags;
         }
         else if (field.FieldType.IsEnum)
         {
-            var choice = new ComboBox { ItemsSource = Enum.GetValues(field.FieldType), SelectedItem = value, MinWidth = 180 };
+            var choices = Enum.GetValues(field.FieldType).Cast<object>().ToList();
+            if (!choices.Contains(value)) choices.Add(value);
+            var choice = new ComboBox { ItemsSource = choices, SelectedItem = value, MinWidth = 180 };
             commit.Add(() => field.SetValue(target, choice.SelectedItem ?? throw new ArgumentException($"Select {label}.")));
             editor = choice;
         }

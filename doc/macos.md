@@ -60,7 +60,8 @@ Avalonia. It shares the
 original Windows tool's `Configuration.cs` and `EventLogEntry.cs`, including the
 Windows XML file format and configuration versions 1–5 for reading. Only current
 configuration version 5 can be written, reset, or calibrated. The existing WPF
-Windows tool is unchanged.
+Windows UI is unchanged; its shared configuration encoder now rounds voltage
+and wheel-size values instead of truncating floating-point representations.
 
 Build with the .NET 10 SDK:
 
@@ -93,7 +94,10 @@ runtime behavior needs verification on those systems.
 5. Write + verify asks for confirmation, writes settings, then reads them back
    and compares the bytes. A successful acknowledgement alone is insufficient.
 6. Calibration saves/resets measured battery voltage correction. Event log has
-   explicit start/stop and export controls. It retains a bounded recent log.
+   explicit start/stop and export controls. On connection the tool queries the
+   firmware's logging state, including logging left on by another client. USB
+   disconnection resets the controls; reconnecting queries the state again.
+   The viewer retains a bounded recent log.
 
 All numeric inputs use a decimal point and metric units except wheel size in
 inches. "Display imperial units" changes the controller's display setting; it
@@ -103,8 +107,17 @@ are mutually exclusive. Variable PAS and Torque PAS require PAS and cannot be
 combined. Torque PAS is only available on TSDZ2. Do not enable options without
 understanding their effect on motor behavior.
 
+Portable XML files include an optional `UseFreedomUnits` element so the display
+unit setting survives saving and reopening. Windows-tool XML files omit this
+element; opening one retains the editor's current display-unit selection.
+The Windows tool can read portable files but does not preserve this extension
+when it saves them again.
+
 XML may be edited offline after selecting the target controller. Opening a file
-does not write to hardware. The app requires a successful controller read in the
+does not write to hardware. Import/export validates structure and finite numeric
+values so a legacy or out-of-range configuration can be backed up unchanged.
+Controller-specific ranges and assist-option combinations are enforced before
+writing to hardware. The app requires a successful controller read in the
 current connection before permitting a settings write. Current limits follow
 the upstream tool (BBS02: 30 A, BBSHD: 33 A, TSDZ2: 20 A); these are software
 bounds, not recommendations for your motor, battery, or controller.
@@ -115,10 +128,15 @@ bounds, not recommendations for your motor, battery, or controller.
 dotnet run --project src/tool-portable/Checks/BBSFW.Checks.csproj
 ```
 
-Checks exercise the original XML/binary codec against an independent wire
-fixture, serial framing, checksums, mock controller read/write/read-back,
-calibration encoding, version rejection, timeout handling, and desktop controls
-in Avalonia's headless environment. These do not access a physical controller.
+Checks exercise the XML/binary codec against an independent wire fixture,
+all 9901 centivolt values from 1–100 V, all 301 wheel sizes from 10–40 inches,
+imperial-unit XML round-trips, legacy/invalid-setting archives, serial framing,
+checksums, mock controller read/write/read-back, calibration encoding, version
+rejection, timeout handling, and desktop controls in Avalonia's headless
+environment. Logging checks cover reconnecting with logging already enabled,
+USB unplug, and stopping logging with the first click after reconnecting.
+Event checks distinguish packed signed temperatures from unsigned counts/status.
+These do not access a physical controller.
 
 Hardware verification on Apple Silicon macOS with an IAP15F2K61S2 BBS02 controller
 covered firmware 1.5.99 flashing at 19200 baud, version/configuration reads,

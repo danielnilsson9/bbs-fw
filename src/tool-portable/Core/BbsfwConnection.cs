@@ -38,6 +38,7 @@ public sealed class BbsfwConnection : IAsyncDisposable
     public Controller ControllerType { get; private set; }
     public int ConfigVersion { get; private set; }
     public string FirmwareVersion { get; private set; } = "";
+    public bool LoggingEnabled { get; private set; }
     public event Action<EventLogEntry> EventLog;
     public event Action<string> Disconnected;
 
@@ -63,6 +64,7 @@ public sealed class BbsfwConnection : IAsyncDisposable
             if (!Enum.IsDefined(ControllerType) || ControllerType == Controller.Unknown)
                 throw new InvalidDataException("Firmware reported an unsupported controller.");
             IsConnected = true;
+            await ReadLoggingAsync();
         }
         catch
         {
@@ -130,6 +132,15 @@ public sealed class BbsfwConnection : IAsyncDisposable
         byte[] response = await ExchangeAsync(Protocol.Frame(2, 0xf0, (byte)(enabled ? 1 : 0)),
             2, 0xf0, TimeSpan.FromSeconds(3));
         if (response[2] != (enabled ? 1 : 0)) throw new IOException("Logging acknowledgement did not match.");
+        LoggingEnabled = enabled;
+    }
+
+    private async Task ReadLoggingAsync()
+    {
+        RequireConnected();
+        byte[] response = await ExchangeAsync(Protocol.Frame(1, 2), 1, 2, TimeSpan.FromSeconds(3));
+        if (response[2] > 1) throw new InvalidDataException("Invalid logging state reported by controller.");
+        LoggingEnabled = response[2] == 1;
     }
 
     private void RequireConnected()
@@ -174,6 +185,7 @@ public sealed class BbsfwConnection : IAsyncDisposable
             // must never satisfy a subsequent request, especially a write.
             IsConnected = false;
             stop?.Cancel();
+            LoggingEnabled = false;
             throw;
         }
         finally
@@ -201,7 +213,12 @@ public sealed class BbsfwConnection : IAsyncDisposable
                     {
                         // Data-bearing events cannot be decoded from an event-only frame.
                         if (frame[1] >= 128 && frame[0] != 0xed) continue;
-                        EventLog?.Invoke(new EventLogEntry(frame[1], frame[0] == 0xed ? frame[2] << 8 | frame[3] : null));
+                        // eventlog_write_data transports 16 raw bits. Known
+                        // events use unsigned counts/status or two signed
+                        // temperature bytes; a blanket Int16 cast is incorrect.
+                        EventLog?.Invoke(frame[0] == 0xed
+                            ? EventLogEntry.FromWireData(frame[1], frame[2], frame[3])
+                            : new EventLogEntry(frame[1], null));
                     }
                     else
                     {
@@ -214,6 +231,7 @@ public sealed class BbsfwConnection : IAsyncDisposable
         catch (Exception e)
         {
             IsConnected = false;
+            LoggingEnabled = false;
             stop.Cancel();
             lock (gate) pending?.TrySetException(e);
             Disconnected?.Invoke(e.Message);
@@ -223,6 +241,7 @@ public sealed class BbsfwConnection : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         IsConnected = false;
+        LoggingEnabled = false;
         stop?.Cancel();
         lock (gate) pending?.TrySetException(new IOException("Connection closed."));
         if (reader != null)

@@ -75,6 +75,15 @@ namespace BBSFW.Model
 		public string Message { get; private set; }
 
 
+		// The wire carries raw 16-bit data, not a universal signed scalar.
+		// Known scalar events are unsigned counts/flags; temperatures pack two
+		// signed bytes. Interpret each event in Parse rather than casting the
+		// entire payload to Int16 (which would corrupt high status bits).
+		public static EventLogEntry FromWireData(byte evt, byte high, byte low)
+		{
+			return new EventLogEntry(evt, (high << 8) | low);
+		}
+
 		public EventLogEntry(int evt, int? data)
 		{
 			Timestamp = DateTime.Now;
@@ -169,8 +178,8 @@ namespace BBSFW.Model
 					return $"Lights status changed to {_data}.";
 				case EVT_DATA_TEMPERATURE:
 					{
-						byte[] raw = BitConverter.GetBytes(_data.Value);
-						return $"Temperature, motor={(sbyte)raw[1]}C, controller={(sbyte)raw[0]}C.";
+						int raw = _data.Value;
+						return $"Temperature, motor={unchecked((sbyte)(raw >> 8))}C, controller={unchecked((sbyte)raw)}C.";
 					}
 				case EVT_DATA_THERMAL_LIMITING:
 					if (_data.Value != 0)
