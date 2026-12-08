@@ -71,14 +71,14 @@ endif
 	$(info Building bbs-fw for $(TARGET_CONTROLLER))
 
 hex:
-ifeq ($(UNAME), Linux)
+ifneq ($(filter Linux Darwin,$(UNAME)),)
 	@packihx bbs-fw.ihx > bbs-fw.hex
 else
 	@cmd /C tohex.bat
 endif
 
 clean:
-ifeq ($(UNAME), Linux)
+ifneq ($(filter Linux Darwin,$(UNAME)),)
 	@rm -f bbsx/*.hex tsdz2/*.hex *.hex
 	@rm -f bbsx/*.ihx tsdz2/*.ihx *.ihx
 	@rm -f bbsx/*.asm tsdz2/*.asm *.asm

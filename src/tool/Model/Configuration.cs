@@ -668,7 +668,7 @@ namespace BBSFW.Model
 
 				bw.Write((byte)MaxCurrentAmps);
 				bw.Write((byte)CurrentRampAmpsSecond);
-				bw.Write((UInt16)(MaxBatteryVolts * 100));
+				bw.Write((UInt16)Math.Round(MaxBatteryVolts * 100, MidpointRounding.AwayFromZero));
 				bw.Write((byte)LowCutoffVolts);
 				bw.Write((byte)MaxSpeedKph);
 
@@ -680,7 +680,7 @@ namespace BBSFW.Model
 				bw.Write(UsePretension);
 				bw.Write((byte)PretensionSpeedCutoffKph);
 
-				bw.Write((UInt16)(WheelSizeInch * 10));
+				bw.Write((UInt16)Math.Round(WheelSizeInch * 10, MidpointRounding.AwayFromZero));
 				bw.Write((byte)NumWheelSensorSignals);
 
 				bw.Write((byte)PasStartDelayPulses);
