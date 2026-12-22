@@ -56,6 +56,9 @@ static uint16_t ramp_up_current_interval_ms;
 static uint32_t power_blocked_until_ms;
 
 static uint16_t pretension_cutoff_speed_rpm_x10;
+static bool pretension_disarmed_until_pulse;
+static uint8_t pretension_disarm_pulse_seq;
+static bool last_pretension_only;
 
 static bool lights_state = false;
 
@@ -64,7 +67,7 @@ void apply_pas_cadence(uint8_t* target_current, uint8_t throttle_percent);
 void apply_pas_torque(uint8_t* target_current);
 #endif
 
-void apply_pretension(uint8_t* target_current);
+bool apply_pretension(uint8_t* target_current);
 void apply_cruise(uint8_t* target_current, uint8_t throttle_percent);
 bool apply_throttle(uint8_t* target_current, uint8_t throttle_percent);
 bool apply_speed_limit(uint8_t* target_current, uint8_t throttle_percent, bool pas_engaged, bool throttle_override);
@@ -92,13 +95,14 @@ void app_init()
 
 	uint16_t full_voltage_range_x100 =
 		EXPAND_U16(g_config.max_battery_x100v_u16h, g_config.max_battery_x100v_u16l) - lvc_voltage_x100;
-	uint16_t padded_voltage_range_x100 = (uint16_t)(full_voltage_range_x100 *
-		(100 - BATTERY_FULL_OFFSET_PERCENT - BATTERY_EMPTY_OFFSET_PERCENT) / 100);
+	uint16_t full_voltage_range_x10 = full_voltage_range_x100 / 10u;
+	uint16_t padded_voltage_range_x100 = (uint16_t)((full_voltage_range_x10 *
+		(100u - BATTERY_FULL_OFFSET_PERCENT - BATTERY_EMPTY_OFFSET_PERCENT)) / 10u);
 
 	lvc_ramp_down_end_voltage_x100 = (uint16_t)(lvc_voltage_x100 +
-		(full_voltage_range_x100 * BATTERY_EMPTY_OFFSET_PERCENT / 100));
+		((full_voltage_range_x10 * BATTERY_EMPTY_OFFSET_PERCENT) / 10u));
 	lvc_ramp_down_start_voltage_x100 = (uint16_t)(lvc_ramp_down_end_voltage_x100 +
-		((padded_voltage_range_x100 * LVC_RAMP_DOWN_OFFSET_PERCENT) / 100));
+		(((padded_voltage_range_x100 / 10u) * LVC_RAMP_DOWN_OFFSET_PERCENT) / 10u));
 
 	global_speed_limit_rpm = 0;
 	global_throttle_speed_limit_rpm_x10 = 0;
@@ -111,6 +115,9 @@ void app_init()
 	speed_limit_ramp_interval_rpm_x10 = convert_wheel_speed_kph_to_rpm(SPEED_LIMIT_RAMP_DOWN_INTERVAL_KPH) * 10;
 
 	pretension_cutoff_speed_rpm_x10 = convert_wheel_speed_kph_to_rpm(g_config.pretension_speed_cutoff_kph) * 10;
+	pretension_disarmed_until_pulse = false;
+	pretension_disarm_pulse_seq = 0;
+	last_pretension_only = false;
 
 	cruise_paused = true;
 	operation_mode = OPERATION_MODE_DEFAULT;
@@ -125,6 +132,22 @@ void app_init()
 	}
 }
 
+void app_reload_config()
+{
+	pas_set_stop_delay(g_config.pas_stop_delay_x100s * 10u);
+	speed_sensor_set_signals_per_rpm(g_config.speed_sensor_signals);
+	throttle_init(
+		EXPAND_U16(g_config.throttle_start_voltage_mv_u16h, g_config.throttle_start_voltage_mv_u16l),
+		EXPAND_U16(g_config.throttle_end_voltage_mv_u16h, g_config.throttle_end_voltage_mv_u16l)
+	);
+
+	ramp_up_current_interval_ms = (g_config.max_current_amps * 10u) / g_config.current_ramp_amps_s;
+	speed_limit_ramp_interval_rpm_x10 = convert_wheel_speed_kph_to_rpm(SPEED_LIMIT_RAMP_DOWN_INTERVAL_KPH) * 10;
+	pretension_cutoff_speed_rpm_x10 = convert_wheel_speed_kph_to_rpm(g_config.pretension_speed_cutoff_kph) * 10;
+	app_set_wheel_max_speed_rpm(convert_wheel_speed_kph_to_rpm(g_config.max_speed_kph));
+	reload_assist_params();
+}
+
 void app_process()
 {
 	uint8_t target_current = 0;
@@ -133,6 +156,7 @@ void app_process()
 
 	bool pas_engaged = false;
 	bool throttle_override = false;
+	bool pretension_active = false;
 
 	if (check_power_block())
 	{
@@ -144,13 +168,13 @@ void app_process()
 	}
 	else
 	{
-		apply_pretension(&target_current);
+		pretension_active = apply_pretension(&target_current);
 		apply_pas_cadence(&target_current, throttle_percent);
 #if HAS_TORQUE_SENSOR
 		apply_pas_torque(&target_current);
 #endif // HAS_TORQUE_SENSOR
 
-		pas_engaged = target_current > 0;
+		pas_engaged = target_current > (pretension_active ? 1 : 0);
 
 		apply_cruise(&target_current, throttle_percent);
 
@@ -176,9 +200,18 @@ void app_process()
 #endif
 	bool is_limiting = speed_limiting || thermal_limiting || lvc_limiting || shift_limiting;
 	bool is_braking = apply_brake(&target_current);
+	if (is_braking)
+	{
+		pretension_disarmed_until_pulse = true;
+		pretension_disarm_pulse_seq = speed_sensor_get_pulse_seq();
+	}
+
+	pretension_active = pretension_active && !pas_engaged && !throttle_override && cruise_paused && !is_braking;
+	bool skip_ramp_down = is_braking || shift_limiting || (last_pretension_only && !pretension_active && !pas_engaged && !throttle_override);
+	last_pretension_only = pretension_active;
 
 	apply_current_ramp_up(&target_current, is_limiting || !throttle_override);
-	apply_current_ramp_down(&target_current, !is_braking && !shift_limiting);
+	apply_current_ramp_down(&target_current, !skip_ramp_down);
 
 	motor_set_target_speed(target_cadence);
 	motor_set_target_current(target_current);
@@ -285,6 +318,11 @@ uint8_t app_get_assist_level()
 	return assist_level;
 }
 
+uint8_t app_get_operation_mode()
+{
+	return operation_mode;
+}
+
 uint8_t app_get_lights()
 {
 	return lights_state;
@@ -358,15 +396,73 @@ uint8_t app_get_temperature()
 	return (uint8_t)temp_max;
 }
 
-void apply_pretension(uint8_t* target_current)
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+bool app_is_programming_safe()
 {
-	uint16_t current_speed_rpm_x10 = speed_sensor_get_rpm_x10();
-
-	if (g_config.use_speed_sensor && g_config.use_pretension && current_speed_rpm_x10 > pretension_cutoff_speed_rpm_x10)
+	if (motor_is_enabled() ||
+		motor_get_target_current() != 0 ||
+		motor_get_battery_current_x10() != 0)
 	{
-		*target_current = 1;
+		return false;
 	}
-	return;
+
+	if (speed_sensor_is_moving() || speed_sensor_get_rpm_x10() != 0)
+	{
+		return false;
+	}
+
+	if (pas_is_pedaling_forwards() ||
+		pas_is_pedaling_backwards() ||
+		pas_get_cadence_rpm_x10() != 0 ||
+		assist_level == ASSIST_PUSH ||
+		!cruise_paused ||
+		last_pretension_only)
+	{
+		return false;
+	}
+
+	if (!throttle_ok() || throttle_read() != 0)
+	{
+		return false;
+	}
+
+	return true;
+}
+#endif
+
+bool apply_pretension(uint8_t* target_current)
+{
+	if (!g_config.use_speed_sensor || !g_config.use_pretension)
+	{
+		pretension_disarmed_until_pulse = true;
+		pretension_disarm_pulse_seq = speed_sensor_get_pulse_seq();
+		return false;
+	}
+
+	uint16_t current_speed_rpm_x10 = speed_sensor_get_rpm_x10();
+	uint8_t pulse_seq = speed_sensor_get_pulse_seq();
+
+	if (brake_is_activated() ||
+		!speed_sensor_is_moving() ||
+		speed_sensor_is_decel_stalled() ||
+		current_speed_rpm_x10 <= pretension_cutoff_speed_rpm_x10)
+	{
+		pretension_disarmed_until_pulse = true;
+		pretension_disarm_pulse_seq = pulse_seq;
+		return false;
+	}
+
+	if (pretension_disarmed_until_pulse)
+	{
+		if (pulse_seq == pretension_disarm_pulse_seq)
+		{
+			return false;
+		}
+		pretension_disarmed_until_pulse = false;
+	}
+
+	*target_current = 1;
+	return true;
 }
 
 void apply_pas_cadence(uint8_t* target_current, uint8_t throttle_percent)
@@ -689,22 +785,37 @@ bool apply_low_voltage_limit(uint8_t* target_current)
 	static bool lvc_limiting = false;
 
 	static uint32_t next_voltage_reading_ms = 125;
-	static int32_t flt_min_bat_volt_x100 = 100 * 100;
+	static uint16_t flt_min_bat_volt_x100 = 100 * 100;
 
 	if (system_ms() > next_voltage_reading_ms)
 	{
 		next_voltage_reading_ms = system_ms() + 125;
-		int32_t voltage_reading_x100 = motor_get_battery_voltage_x10() * 10ul;
+		uint16_t voltage_reading_x100 = motor_get_battery_voltage_x10() * 10u;
 
-		if (voltage_reading_x100 < flt_min_bat_volt_x100)
+		if (voltage_reading_x100 > 0)
 		{
-			flt_min_bat_volt_x100 = EXPONENTIAL_FILTER(flt_min_bat_volt_x100, voltage_reading_x100, 8);
+			if (voltage_reading_x100 < flt_min_bat_volt_x100)
+			{
+				flt_min_bat_volt_x100 = (uint16_t)(((uint32_t)flt_min_bat_volt_x100 * 7u + voltage_reading_x100) >> 3);
+			}
+			else if (voltage_reading_x100 > flt_min_bat_volt_x100)
+			{
+				// Allow filtered minimum voltage to recover (~0.24 V/s at 125 ms interval) after transient load sag
+				if (flt_min_bat_volt_x100 + 3u < voltage_reading_x100)
+				{
+					flt_min_bat_volt_x100 += 3u;
+				}
+				else
+				{
+					flt_min_bat_volt_x100 = voltage_reading_x100;
+				}
+			}
 		}
 
 		if (eventlog_is_enabled() && system_ms() > next_log_volt_ms)
 		{
 			next_log_volt_ms = system_ms() + 10000;
-			eventlog_write_data(EVT_DATA_VOLTAGE, (uint16_t)voltage_reading_x100);
+			eventlog_write_data(EVT_DATA_VOLTAGE, voltage_reading_x100);
 		}
 	}
 

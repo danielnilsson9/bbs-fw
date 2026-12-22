@@ -19,6 +19,7 @@
 #include "version.h"
 #include "intellisense.h"
 #include "fwconfig.h"
+#include "bafang_cfg.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -35,7 +36,9 @@
 #define REQUEST_TYPE_WRITE						0x02
 
 #define REQUEST_TYPE_BAFANG_READ				0x11
+#define REQUEST_TYPE_BAFANG_INFO_READ			0x14
 #define REQUEST_TYPE_BAFANG_WRITE				0x16
+#define REQUEST_TYPE_BAFANG_SERIAL_WRITE		0x17
 
 
 // Firmware config tool communication
@@ -83,6 +86,34 @@ static uint8_t msgbuf[BUFFER_SIZE];
 static uint32_t last_recv_ms;
 static uint32_t discard_until_ms;
 
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+#define QUIET_GAP_DISCARD_MS		25u
+#define MAX_CONTINUOUS_DISCARD_MS	500u
+#define OPTIONAL_CSUM_WINDOW_MS		25u
+#define MAX_BAFANG_CFG_WRITE_DATA	80u
+
+static bool is_discarding;
+static uint32_t discard_started_ms;
+static bool opt_csum_active;
+static uint8_t opt_csum_byte;
+static uint32_t opt_csum_set_ms;
+static uint32_t current_process_ms;
+static bool recv_idle_window_elapsed;
+
+static void shift_msgbuf(uint8_t count)
+{
+	uint8_t rem = (uint8_t)(msg_len - count);
+	for (uint8_t i = 0; i < rem; ++i)
+	{
+		msgbuf[i] = msgbuf[i + count];
+	}
+	msg_len = rem;
+}
+
+static int16_t try_process_bafang_info_read_request();
+static int16_t try_process_bafang_serial_write_request();
+#endif
+
 static uint8_t compute_checksum(uint8_t* buf, uint8_t length);
 static void write_uart_and_increment_checksum(uint8_t data, uint8_t* checksum);
 
@@ -124,6 +155,15 @@ void extcom_init()
 	msg_len = 0;
 	last_recv_ms = 0;
 	discard_until_ms = 0;
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+	is_discarding = false;
+	discard_started_ms = 0;
+	opt_csum_active = false;
+	opt_csum_byte = 0;
+	opt_csum_set_ms = 0;
+	current_process_ms = 0;
+	recv_idle_window_elapsed = false;
+#endif
 
 	// Bafang standard baud rate
 	uart_open(1200);
@@ -143,6 +183,7 @@ void extcom_init()
 void extcom_process()
 {
 	uint32_t now = system_ms();
+#if EGGRIDER_MODE == EGGRIDER_MODE_OFF
 
 	while (uart_available())
 	{
@@ -190,6 +231,125 @@ void extcom_process()
 			last_recv_ms = 0;
 		}
 	}
+#else
+	current_process_ms = now;
+
+	if (is_discarding)
+	{
+		if (now < discard_until_ms)
+		{
+			bool drained_any = false;
+			while (uart_available())
+			{
+				uart_read();
+				drained_any = true;
+			}
+			if (drained_any && (now - discard_started_ms) < MAX_CONTINUOUS_DISCARD_MS)
+			{
+				discard_until_ms = now + QUIET_GAP_DISCARD_MS;
+			}
+			return;
+		}
+		is_discarding = false;
+		discard_until_ms = 0;
+	}
+
+	while (uart_available())
+	{
+		uint8_t b = uart_read();
+
+		if (msg_len == 0 && opt_csum_active)
+		{
+			bool in_window = (now - opt_csum_set_ms) <= OPTIONAL_CSUM_WINDOW_MS;
+			uint8_t expected = opt_csum_byte;
+			opt_csum_active = false;
+			if (in_window && b == expected)
+			{
+				continue;
+			}
+		}
+
+		if (msg_len == BUFFER_SIZE)
+		{
+			msg_len = 0;
+			while (uart_available()) uart_read();
+			is_discarding = true;
+			discard_started_ms = now;
+			discard_until_ms = now + QUIET_GAP_DISCARD_MS;
+			eventlog_write(EVT_ERROR_EXTCOM_DISCARD);
+			return;
+		}
+
+		msgbuf[msg_len++] = b;
+		last_recv_ms = now;
+	}
+
+	uint32_t idle_ms = (msg_len > 0) ? (now - last_recv_ms) : 0u;
+	recv_idle_window_elapsed = (idle_ms > OPTIONAL_CSUM_WINDOW_MS);
+
+	if (msg_len > 0 && idle_ms > 100u)
+	{
+		if (msg_len == 2 &&
+			msgbuf[0] == REQUEST_TYPE_BAFANG_READ &&
+			msgbuf[1] == OPCODE_BAFANG_TOOL_READ_CONNECT)
+		{
+			bafang_cfg_send_version();
+		}
+		msg_len = 0;
+		opt_csum_active = false;
+	}
+
+	while (msg_len > 0)
+	{
+		if (opt_csum_active)
+		{
+			bool in_window = (now - opt_csum_set_ms) <= OPTIONAL_CSUM_WINDOW_MS;
+			uint8_t expected = opt_csum_byte;
+			opt_csum_active = false;
+			if (in_window && msgbuf[0] == expected)
+			{
+				if (msg_len > 1)
+				{
+					shift_msgbuf(1u);
+					continue;
+				}
+				msg_len = 0;
+				break;
+			}
+		}
+
+		int16_t res = try_process_request();
+		if (res == KEEP)
+		{
+			break;
+		}
+		else if (res == DISCARD)
+		{
+			msg_len = 0;
+			last_recv_ms = 0;
+			opt_csum_active = false;
+			while (uart_available()) uart_read();
+			is_discarding = true;
+			discard_started_ms = now;
+			discard_until_ms = now + QUIET_GAP_DISCARD_MS;
+			eventlog_write(EVT_ERROR_EXTCOM_DISCARD);
+			break;
+		}
+		else if (res > 0)
+		{
+			if ((uint8_t)res < msg_len)
+			{
+				shift_msgbuf((uint8_t)res);
+			}
+			else
+			{
+				msg_len = 0;
+				last_recv_ms = 0;
+			}
+			break;
+		}
+	}
+#endif
 }
 
 
@@ -228,6 +388,12 @@ static int16_t try_process_request()
 		return try_process_bafang_read_request();
 	case REQUEST_TYPE_BAFANG_WRITE:
 		return try_process_bafang_write_request();
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+	case REQUEST_TYPE_BAFANG_INFO_READ:
+		return try_process_bafang_info_read_request();
+	case REQUEST_TYPE_BAFANG_SERIAL_WRITE:
+		return try_process_bafang_serial_write_request();
+#endif
 	}
 
 	return DISCARD; // unknown message
@@ -304,6 +470,77 @@ static int16_t try_process_bafang_read_request()
 		return process_bafang_display_read_unknown3();
 	case OPCODE_BAFANG_DISPLAY_READ_MOVING:
 		return process_bafang_display_read_moving();
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+	case OPCODE_BAFANG_TOOL_READ_CONNECT:
+		if (msg_len == 2)
+		{
+			if (recv_idle_window_elapsed)
+			{
+				bafang_cfg_send_version();
+				return 2;
+			}
+			return KEEP;
+		}
+		if (msgbuf[2] == 0x62u)
+		{
+			bafang_cfg_send_version();
+			return 3;
+		}
+		if (msgbuf[2] == 0x04u)
+		{
+			if (msg_len < 5)
+			{
+				return KEEP;
+			}
+			if (msgbuf[3] == 0xB0u && msgbuf[4] == 0x05u)
+			{
+				bafang_cfg_send_version();
+				return 5;
+			}
+			return DISCARD;
+		}
+		if (msgbuf[2] == REQUEST_TYPE_READ ||
+			msgbuf[2] == REQUEST_TYPE_WRITE ||
+			msgbuf[2] == REQUEST_TYPE_BAFANG_READ ||
+			msgbuf[2] == REQUEST_TYPE_BAFANG_INFO_READ ||
+			msgbuf[2] == REQUEST_TYPE_BAFANG_WRITE ||
+			msgbuf[2] == REQUEST_TYPE_BAFANG_SERIAL_WRITE)
+		{
+			bafang_cfg_send_version();
+			return 2;
+		}
+		return DISCARD;
+
+	case OPCODE_BAFANG_TOOL_READ_BASIC:
+		bafang_cfg_send_basic();
+		opt_csum_active = true;
+		opt_csum_byte = (uint8_t)(REQUEST_TYPE_BAFANG_READ + OPCODE_BAFANG_TOOL_READ_BASIC);
+		opt_csum_set_ms = current_process_ms;
+		return 2;
+
+	case OPCODE_BAFANG_TOOL_READ_PAS:
+		bafang_cfg_send_pedal();
+		opt_csum_active = true;
+		opt_csum_byte = (uint8_t)(REQUEST_TYPE_BAFANG_READ + OPCODE_BAFANG_TOOL_READ_PAS);
+		opt_csum_set_ms = current_process_ms;
+		return 2;
+
+	case OPCODE_BAFANG_TOOL_READ_THROTTLE:
+		bafang_cfg_send_throttle();
+		opt_csum_active = true;
+		opt_csum_byte = (uint8_t)(REQUEST_TYPE_BAFANG_READ + OPCODE_BAFANG_TOOL_READ_THROTTLE);
+		opt_csum_set_ms = current_process_ms;
+		return 2;
+
+	case 0x50u:
+	case 0x55u:
+	case 0x56u:
+	case 0x57u:
+		opt_csum_active = true;
+		opt_csum_byte = (uint8_t)(REQUEST_TYPE_BAFANG_READ + msgbuf[1]);
+		opt_csum_set_ms = current_process_ms;
+		return 2;
+#endif
 	}
 
 	return DISCARD;
@@ -328,8 +565,90 @@ static int16_t try_process_bafang_write_request()
 		return process_bafang_display_write_speed_limit();
 	}
 
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+	if (msgbuf[1] >= 0x50u && msgbuf[1] <= 0x5Fu)
+	{
+		if (msg_len < 3)
+		{
+			return KEEP;
+		}
+
+		uint8_t block_id = msgbuf[1];
+		uint8_t data_len = msgbuf[2];
+		uint8_t expected_len = bafang_cfg_expected_write_len(block_id);
+
+		if ((expected_len != 0u && data_len != expected_len) || data_len > MAX_BAFANG_CFG_WRITE_DATA)
+		{
+			return DISCARD;
+		}
+
+		uint8_t total_len = (uint8_t)(4u + data_len);
+		if (msg_len < total_len)
+		{
+			return KEEP;
+		}
+
+		// Bafang config write checksum excludes lead byte 0x16
+		uint8_t calc = compute_checksum(&msgbuf[1], (uint8_t)(2u + data_len));
+		if (calc == msgbuf[3u + data_len])
+		{
+			uint8_t status = bafang_cfg_handle_write(block_id, &msgbuf[3], data_len);
+			bafang_cfg_send_write_ack(block_id, status);
+		}
+		return (int16_t)total_len;
+	}
+#endif
+
 	return DISCARD;
 }
+
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+static int16_t try_process_bafang_info_read_request()
+{
+	if (msg_len < 2)
+	{
+		return KEEP;
+	}
+
+	if (msgbuf[1] >= 0x10u && msgbuf[1] <= 0x17u)
+	{
+		opt_csum_active = true;
+		opt_csum_byte = (uint8_t)(REQUEST_TYPE_BAFANG_INFO_READ + msgbuf[1]);
+		opt_csum_set_ms = current_process_ms;
+		return 2;
+	}
+
+	return DISCARD;
+}
+
+static int16_t try_process_bafang_serial_write_request()
+{
+	if (msg_len < 3)
+	{
+		return KEEP;
+	}
+
+	uint8_t sub_id = msgbuf[1];
+	uint8_t data_len = msgbuf[2];
+	if (data_len > MAX_BAFANG_CFG_WRITE_DATA)
+	{
+		return DISCARD;
+	}
+
+	uint8_t total_len = (uint8_t)(4u + data_len);
+	if (msg_len < total_len)
+	{
+		return KEEP;
+	}
+
+	uint8_t calc = compute_checksum(&msgbuf[1], (uint8_t)(2u + data_len));
+	if (calc == msgbuf[3u + data_len])
+	{
+		bafang_cfg_send_write_ack(sub_id, BAFANG_CFG_ERR_GENERIC);
+	}
+	return (int16_t)total_len;
+}
+#endif
 
 
 
@@ -459,6 +778,13 @@ static int16_t process_write_config()
 	uint8_t version = msgbuf[2];
 	uint8_t length = msgbuf[3];
 
+#if EGGRIDER_MODE != EGGRIDER_MODE_OFF
+	if ((uint16_t)length + 5u > BUFFER_SIZE)
+	{
+		return DISCARD;
+	}
+#endif
+
 	if (msg_len < 4 + length + 1)
 	{
 		return KEEP;
@@ -471,6 +797,10 @@ static int16_t process_write_config()
 		{
 			memcpy(&g_config, msgbuf + 4, sizeof(config_t));
 			result = cfgstore_save_config();
+			if (result)
+			{
+				app_reload_config();
+			}
 		}
 
 		uint8_t checksum = 0;

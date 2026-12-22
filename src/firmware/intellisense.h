@@ -21,4 +21,10 @@
 
 #endif
 
+#if (defined(SDCC) || defined(__SDCC)) && defined(__SDCC_mcs51)
+#define FW_XDATA __xdata
+#else
+#define FW_XDATA
+#endif
+
 #endif

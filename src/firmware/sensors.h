@@ -26,6 +26,8 @@ bool pas_is_pedaling_backwards();
 void speed_sensor_set_signals_per_rpm(uint8_t num_signals);
 bool speed_sensor_is_moving();
 uint16_t speed_sensor_get_rpm_x10();
+uint8_t speed_sensor_get_pulse_seq();
+bool speed_sensor_is_decel_stalled();
 
 uint16_t torque_sensor_get_nm_x100();
 bool torque_sensor_ok();

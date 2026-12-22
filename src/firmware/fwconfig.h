@@ -167,6 +167,18 @@
 	#else
 	#define DISPLAY_RANGE_FIELD_DATA		DISPLAY_RANGE_FIELD_POWER
 	#endif
-#endif 
+#endif
+
+// EggRider C1 / Bafang UART programming protocol support (compile-time opt-in)
+// 0 (OFF):             original upstream behavior (default, zero flash/RAM overhead)
+// 1 (READ_ONLY):       0x11 0x51..0x54 reads enabled; 0x16 0x50..0x5F & 0x17 writes rejected with error ACK
+// 2 (VALIDATED_WRITE): full-page staged validation, stationary safety interlocks, verified EEPROM write & rollback
+#define EGGRIDER_MODE_OFF					0
+#define EGGRIDER_MODE_READ_ONLY				1
+#define EGGRIDER_MODE_VALIDATED_WRITE		2
+
+#ifndef EGGRIDER_MODE
+	#define EGGRIDER_MODE					EGGRIDER_MODE_OFF
+#endif
 
 #endif

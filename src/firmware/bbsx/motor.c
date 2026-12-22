@@ -177,6 +177,11 @@ void motor_disable()
 	}	
 }
 
+bool motor_is_enabled()
+{
+	return GET_PIN_STATE(PIN_MOTOR_POWER_ENABLE) != 0;
+}
+
 uint16_t motor_status()
 {
 	return status_flags;
