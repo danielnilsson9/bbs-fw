@@ -141,6 +141,7 @@ void cfgstore_init();
 
 bool cfgstore_reset_config();
 bool cfgstore_save_config();
+bool cfgstore_save_config_verified(const config_t FW_XDATA* candidate, bool FW_XDATA* out_changed);
 
 bool cfgstore_reset_pstate();
 bool cfgstore_save_pstate();

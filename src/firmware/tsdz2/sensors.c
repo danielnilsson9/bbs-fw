@@ -23,7 +23,7 @@
 #define PAS_SENSOR_MIN_PULSE_MS_X10		50	// 500rpm limit
 
 #define SPEED_SENSOR_MIN_PULSE_MS_X10	500
-#define SPEED_SENSOR_TIMEOUT_MS_X10		25000
+#define SPEED_SENSOR_TIMEOUT_MS_X10		15000
 
 
 static volatile uint16_t pas_pulse_counter;
@@ -35,7 +35,8 @@ static bool pas_prev2;
 static uint16_t pas_stop_delay_periods;
 
 static volatile uint16_t speed_ticks_period_length; // pulse length counted in interrupt frequency (100us)
-static uint16_t speed_period_counter;
+static volatile uint16_t speed_period_counter;
+static volatile uint8_t speed_pulse_seq;
 static bool speed_prev_state;
 static uint8_t speed_ticks_per_rpm;
 
@@ -51,6 +52,7 @@ void sensors_init()
 	pas_stop_delay_periods = 1500;
 	speed_period_counter = 0;
 	speed_ticks_period_length = 0;
+	speed_pulse_seq = 0;
 	speed_prev_state = false;
 	speed_ticks_per_rpm = 1;
 
@@ -150,16 +152,43 @@ bool speed_sensor_is_moving()
 uint16_t speed_sensor_get_rpm_x10()
 {
 	uint16_t tmp;
+	uint16_t cur;
 	TIM4->IER &= ~TIM4_IT_UPDATE; // disable timer4 interrupts
 	tmp = speed_ticks_period_length;
+	cur = speed_period_counter;
 	TIM4->IER |= TIM4_IT_UPDATE;
 
 	if (tmp > 0)
 	{
+		if (cur > tmp)
+		{
+			tmp = cur;
+		}
 		return 6000000ul / tmp / speed_ticks_per_rpm;
 	}
 
 	return 0;
+}
+
+uint8_t speed_sensor_get_pulse_seq()
+{
+	return speed_pulse_seq;
+}
+
+bool speed_sensor_is_decel_stalled()
+{
+	uint16_t tmp;
+	uint16_t cur;
+	TIM4->IER &= ~TIM4_IT_UPDATE;
+	tmp = speed_ticks_period_length;
+	cur = speed_period_counter;
+	TIM4->IER |= TIM4_IT_UPDATE;
+
+	if (tmp == 0 || cur > 11000u)
+	{
+		return true;
+	}
+	return (tmp < 32768u) && (cur > (uint16_t)(tmp << 1));
 }
 
 
@@ -252,6 +281,7 @@ void isr_timer4_ovf(void) __interrupt(ITC_IRQ_TIM4_OVF)
 			if (speed_period_counter <= SPEED_SENSOR_TIMEOUT_MS_X10)
 			{
 				speed_ticks_period_length = speed_period_counter;
+				speed_pulse_seq++;
 			}
 			else
 			{

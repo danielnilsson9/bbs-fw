@@ -85,6 +85,56 @@ bool cfgstore_save_config()
 	return write_config();
 }
 
+#if EGGRIDER_MODE == EGGRIDER_MODE_VALIDATED_WRITE
+static FW_XDATA config_t s_backup_cfg;
+static FW_XDATA config_t s_verify_cfg;
+
+bool cfgstore_save_config_verified(const config_t FW_XDATA* candidate, bool FW_XDATA* out_changed)
+{
+	if (out_changed != 0)
+	{
+		*out_changed = false;
+	}
+
+	if (memcmp(&g_config, candidate, sizeof(config_t)) == 0)
+	{
+		return true;
+	}
+
+	memcpy(&s_backup_cfg, &g_config, sizeof(config_t));
+	memcpy(&g_config, candidate, sizeof(config_t));
+
+	bool prev_evt = eventlog_is_enabled();
+	eventlog_set_enabled(false);
+
+	uint8_t wres = write(EEPROM_CONFIG_PAGE, CONFIG_VERSION, (uint8_t*)&g_config, sizeof(config_t));
+	uint8_t rres = EEPROM_ERROR_READ;
+	if (wres == EEPROM_OK)
+	{
+		rres = read(EEPROM_CONFIG_PAGE, CONFIG_VERSION, (uint8_t*)&s_verify_cfg, sizeof(config_t));
+	}
+
+	bool verified = (wres == EEPROM_OK) &&
+		(rres == EEPROM_OK) &&
+		(memcmp(&s_verify_cfg, candidate, sizeof(config_t)) == 0);
+
+	if (!verified)
+	{
+		memcpy(&g_config, &s_backup_cfg, sizeof(config_t));
+		write(EEPROM_CONFIG_PAGE, CONFIG_VERSION, (uint8_t*)&g_config, sizeof(config_t));
+		eventlog_set_enabled(prev_evt);
+		return false;
+	}
+
+	eventlog_set_enabled(prev_evt);
+	if (out_changed != 0)
+	{
+		*out_changed = true;
+	}
+	return true;
+}
+#endif
+
 bool cfgstore_reset_pstate()
 {
 	load_default_pstate();

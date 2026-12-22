@@ -21,6 +21,10 @@ MAINSRC = main.c
 SUBDIRS = 
 		
 CFLAGS = -Ddouble=float --std-c99 -D$(TARGET_CONTROLLER)
+
+ifdef EGGRIDER_MODE
+	CFLAGS += -DEGGRIDER_MODE=$(EGGRIDER_MODE)
+endif
 	
 # Target Specific
 ifeq ($(TARGET_CONTROLLER), BBSHD)

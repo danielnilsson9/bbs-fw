@@ -410,6 +410,11 @@ void motor_disable()
 	control_state = CONTROL_STATE_DISABLE;
 }
 
+bool motor_is_enabled()
+{
+	return control_state != CONTROL_STATE_DISABLE;
+}
+
 uint16_t motor_status()
 {
 	static uint16_t last_status = 0;

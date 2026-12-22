@@ -108,10 +108,10 @@ void battery_init()
 	uint16_t battery_range_x100v = battery_max_voltage_x100v - battery_min_voltage_x100v;
 
 	battery_full_x100v = battery_max_voltage_x100v -
-		((BATTERY_FULL_OFFSET_PERCENT * battery_range_x100v) / 100);
+		(uint16_t)(((uint32_t)BATTERY_FULL_OFFSET_PERCENT * battery_range_x100v) / 100u);
 
 	battery_empty_x100v = battery_min_voltage_x100v +
-		((BATTERY_EMPTY_OFFSET_PERCENT * battery_range_x100v) / 100);
+		(uint16_t)(((uint32_t)BATTERY_EMPTY_OFFSET_PERCENT * battery_range_x100v) / 100u);
 }
 
 void battery_process()

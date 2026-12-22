@@ -10,6 +10,7 @@
 #define _MOTOR_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #define MOTOR_ERROR_LVC				0x0800
 #define MOTOR_ERROR_HALL_SENSOR		0x2000
@@ -23,6 +24,7 @@ void motor_process();
 
 void motor_enable();
 void motor_disable();
+bool motor_is_enabled();
 
 uint16_t motor_status();
 uint8_t motor_get_target_speed();
